@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>UnderTalk - Undertale Text Simulator</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Courier+Prime:ital,wght@0,400;0,700;1,400;1,700&family=Press+Start+2P&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <!-- https://github.com/mattdiamond/Recorderjs -->
+    <script src="https://cdn.jsdelivr.net/gh/mattdiamond/Recorderjs@master/dist/recorder.js"></script>
+    
+    <h1>UNDERTALK</h1>
+    
+    <div class="container">
+        <div class="text-box">
+            <div id="output"></div>
+        </div>
+
+        <div class="input-section">
+            <textarea id="input" placeholder="Enter text here"></textarea>
+            
+            <div class="controls">
+                <button id="speakBtn">Play</button>
+                <button id="stopBtn" class="stop">Stop</button>
+                <button id="exportBtn" class="export">Save as .wav</button>
+            </div>
+
+            <div class="settings">
+                <div class="setting">
+                    <label for="voice">VOICE:</label>
+                    <select id="voice">
+
+                    </select>
+                </div>
+
+                <div class="setting">
+                    <label for="speed">SPEED:</label>
+                    <input type="range" id="speed" min="20" max="100" value="50">
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script src="voices.js"></script>
+    <script>
+        const audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        const masterGain = audioContext.createGain();
+        masterGain.gain.value = 0.5;
+        masterGain.connect(audioContext.destination);
+        
+        let recorder = null;
+        let isRecording = false;
+        
+        const audioBuffers = {};
+        const currentSources = {};
+
+        // load voice data
+        async function loadAudioBuffer(url) {
+            const response = await fetch(url);
+            const arrayBuffer = await response.arrayBuffer();
+            return await audioContext.decodeAudioData(arrayBuffer);
+        }
+
+        // load all sounds for a given voice
+        async function preloadVoiceSounds(voiceType) {
+            const voice = voices[voiceType];
+            if (!voice || audioBuffers[voiceType]) return;
+            
+            audioBuffers[voiceType] = {};
+            
+            for (const src of voice.sounds) {
+                try {
+                    audioBuffers[voiceType][src] = await loadAudioBuffer(src);
+                } catch (err) {
+                    console.warn(`Could not load sound: ${src}`, err);
+                }
+            }
+        }
+
+        function playCharSound(char, voiceType) {
+            if (char === ' ' || char === '　') { // from game logic: spaces don't make sound
+                return;
+            }
+
+            const voice = voices[voiceType];
+            if (!voice || voice.sounds.length === 0) return;
+            
+            if (audioContext.state === 'suspended') { // ?
+                audioContext.resume();
+            }
+
+            if (voice.stopprev && currentSources[voiceType]) {
+                try {
+                    currentSources[voiceType].stop();
+                } catch (e) {
+                    // ??
+                }
+            }
+
+            const randomIndex = Math.floor(Math.random() * voice.sounds.length);
+            const soundSrc = voice.sounds[randomIndex];
+            
+            const buffer = audioBuffers[voiceType]?.[soundSrc];
+            if (!buffer) return;
+            const source = audioContext.createBufferSource();
+            source.buffer = buffer;
+            
+            if (voice.effect && voice.effect.type === 'rpitch') { // random pitch variation used for some voices
+                const from = voice.effect.from ?? 1;
+                const to = voice.effect.to ?? 1;
+                const randomPitch = from + Math.random() * (to - from);
+                source.playbackRate.value = randomPitch;
+            }
+        
+            source.connect(masterGain);
+            
+            // add to list of sources if we have to pause it in the future
+            if (voice.stopprev) {
+                currentSources[voiceType] = source;
+            }
+            
+            source.start(0);
+        }
+
+        function populateVoiceDropdown() {
+            const voiceSelect = document.getElementById('voice');
+            voiceSelect.innerHTML = ''; // shouldn't be needed
+            
+            const categories = {
+                general: 'General',
+                undertale: 'Undertale',
+                deltarune: 'Deltarune'
+            };
+            
+            const grouped = {};
+            Object.keys(voices).forEach(voiceKey => {
+                const category = voices[voiceKey].category || 'general';
+                if (!grouped[category]) grouped[category] = [];
+                grouped[category].push(voiceKey);
+            });
+            
+            Object.keys(categories).forEach(categoryKey => {
+                if (!grouped[categoryKey] || grouped[categoryKey].length === 0) return;
+                
+                const optgroup = document.createElement('optgroup');
+                optgroup.label = categories[categoryKey];
+                
+                grouped[categoryKey].forEach(voiceKey => {
+                    const option = document.createElement('option');
+                    option.value = voiceKey;
+                    option.textContent = voices[voiceKey].name;
+                    optgroup.appendChild(option);
+                });
+                
+                voiceSelect.appendChild(optgroup);
+            });
+        }
+
+        populateVoiceDropdown();
+
+        const inputEl = document.getElementById('input');
+        const outputEl = document.getElementById('output');
+        const speakBtn = document.getElementById('speakBtn');
+        const stopBtn = document.getElementById('stopBtn');
+        const exportBtn = document.getElementById('exportBtn');
+        const voiceSelect = document.getElementById('voice');
+        const speedSlider = document.getElementById('speed');
+
+        voiceSelect.addEventListener('change', () => {
+            preloadVoiceSounds(voiceSelect.value);
+        });
+        
+        preloadVoiceSounds(voiceSelect.value); // on load selected voice
+
+        let isPlaying = false;
+        let currentTimeout = null;
+        let speakResolve = null; // when speaking is done
+
+        function speak(text) {
+            return new Promise((resolve) => {
+                if (isPlaying) {
+                    resolve();
+                    return;
+                }
+                
+                speakResolve = resolve;
+                isPlaying = true;
+                outputEl.innerHTML = '';
+                
+                const voiceType = voiceSelect.value;
+                const speed = 120 - speedSlider.value;
+                
+                let index = 0;
+                
+                function displayNextChar() {
+                    if (!isPlaying || index >= text.length) {
+                        isPlaying = false;
+                        if (speakResolve) speakResolve();
+                        return;
+                    }
+                    
+                    const char = text[index];
+                    
+                    playCharSound(char, voiceType);
+                    
+                    if (char === '\n') {
+                        outputEl.innerHTML += '<br>';
+                    } else {
+                        outputEl.innerHTML += char;
+                    }
+                    
+                    index++;
+                    
+                    currentTimeout = setTimeout(displayNextChar, speed);
+                }
+                
+                displayNextChar();
+            });
+        }
+
+        function stop() {
+            if (isRecording) return; // todo: better way to handle this
+            isPlaying = false;
+            if (currentTimeout) {
+                clearTimeout(currentTimeout);
+                currentTimeout = null;
+            }
+        }
+
+        speakBtn.addEventListener('click', () => {
+            if (isRecording) return; // todo: better way to handle this
+            const text = inputEl.value;
+            if (text.trim()) {
+                stop();
+                speak(text);
+            }
+        });
+
+        stopBtn.addEventListener('click', stop);
+
+        
+        function startRecording() {
+            recorder = new Recorder(masterGain, { numChannels: 2 });// recorder -> masterGain
+            recorder.clear();
+            recorder.record();
+            isRecording = true;
+        }
+        
+        function stopRecording() {
+            if (recorder) {
+                recorder.stop();
+                recorder.exportWAV((blob) => {
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = 'export.wav';
+                    document.body.appendChild(a);
+                    a.click();
+                    document.body.removeChild(a);
+                    URL.revokeObjectURL(url);
+                    
+                    exportBtn.textContent = 'Save as .wav';
+                    exportBtn.disabled = false;
+                    isRecording = false;
+                    
+                    recorder.clear();
+                });
+            }
+        }
+        
+        exportBtn.addEventListener('click', async () => {
+            const text = inputEl.value;
+            if (!text.trim()) return;
+            
+            exportBtn.textContent = 'Please wait...';
+            exportBtn.disabled = true;
+            
+            startRecording();
+            
+            stop();
+            
+            await speak(text);
+            
+            setTimeout(() => {
+                stopRecording();
+            }, 500);// wait for extra sounds to finish
+        });
+
+        inputEl.value = "Enter text here";
+    </script>
+</body>
+</html>
